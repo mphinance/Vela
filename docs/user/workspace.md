@@ -407,7 +407,8 @@ const state = ws.getState();
 //   priceStyle, bars?, watermark?, indicatorTitles?, statuslineParts? ({ logo?, name?, market?,
 //   ohlc?, change? }: the status line's segments), rendererConfig (renderer.getConfig() document),
 //   drawings (drawings.toJSON() document), indicators: { manifest: string[], natives: string[] },
-//   ext? (third-party per-chart state, by namespaced key) }
+//   paneOrder? (the indicator panes from top to bottom, each named by its indicator's position
+//   in that ledger: 'native:0', 'manifest:2'), ext? (third-party per-chart state, by namespaced key) }
 // `ext` bags (document root and per chart) carry PLUGIN state — written and restored by
 // handlers plugins register (registerStatePersistence, see the plugin SDK); entries pass
 // through opaquely, so a document never loses them when the plugin isn't loaded.

@@ -113,6 +113,10 @@ export interface CellState {
      *  indicator is visible, else the name/type plus the input(/prop) DELTAS and a
      *  `hidden` flag (defaults are never frozen into documents). */
     indicators?: { manifest: PersistedManifestEntry[]; natives: PersistedNativeEntry[] };
+    /** The study panes from top to bottom, as the `indicators` entries they hold. Absent
+     *  with fewer than two, and in documents written before the order was saved: the panes
+     *  then stack as their indicators mount. */
+    paneOrder?: PersistedPaneRef[];
     /** Third-party per-chart state, by namespaced key (`'vendor.feature'`) — written and
      *  read by registered state-persistence handlers (`registerStatePersistence`, scope
      *  `'cell'`). Values are OPAQUE here: the codec preserves entries verbatim — a key
@@ -128,6 +132,10 @@ export type PersistedManifestEntry = string | { name: string; inputs?: Record<st
  *  the historical shape and still the common case; the object form carries the input
  *  DELTAS and/or the hidden flag so native settings and visibility survive a reload. */
 export type PersistedNativeEntry = string | { type: string; inputs?: Record<string, unknown>; hidden?: boolean };
+
+/** An indicator of the same document, by its position in `indicators.natives` or
+ *  `indicators.manifest` (see `CellState.paneOrder`) — indicator ids do not survive a reload. */
+export type PersistedPaneRef = `native:${number}` | `manifest:${number}`;
 
 /** One entry of the document's `charts` array: a chart's state plus its cell IDENTITY. */
 export interface ChartState extends CellState {
@@ -360,6 +368,10 @@ function sanitizeCell(raw: unknown): CellState | null {
               }).map(successorNative)
             : [];
         out.indicators = { manifest, natives };
+    }
+    if (Array.isArray(c.paneOrder)) {
+        const refs = c.paneOrder.filter((r): r is PersistedPaneRef => typeof r === 'string' && /^(native|manifest):\d+$/.test(r));
+        if (refs.length > 0) out.paneOrder = [...new Set(refs)];
     }
     const ext = sanitizeExt(c.ext);
     if (ext) out.ext = ext;

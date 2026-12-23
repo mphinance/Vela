@@ -13,7 +13,9 @@ import type {
     InputChangeEvent,
     ClickEvent,
     CrosshairEvent,
+    PaneAction,
 } from '../src/core/ports/IChartRenderer';
+import type { ScriptingEngine } from '../src/core/ports/ScriptingEngine';
 import type { MarketDataFeed } from '../src/core/ports/MarketDataFeed';
 import type { OHLCV } from '../src/core/model/ohlcv';
 import type { InputValue } from '../src/core/model/inputs';
@@ -847,5 +849,162 @@ describe('the stacking of natives across a reload', () => {
         await settle();
         expect([placeOf(cell, 'aroon') < 0, placeOf(cell, 'rsi') < 0, latest.series['ind-1']]).toEqual([true, true, 3]);
         cell.destroy();
+    });
+});
+
+describe('ChartCell pane order is saved with the chart (#524)', () => {
+    class PaneRenderer extends TrackedRenderer {
+        override readonly capabilities: RendererCapabilities = { ...new FakeRenderer().capabilities, paneManagement: true };
+        setIndicatorPane(): void {}
+        orderPanes(): void {}
+        private paneAction: ((a: PaneAction) => void) | null = null;
+        onPaneAction(cb: (a: PaneAction) => void): Unsubscribe {
+            this.paneAction = cb;
+            return () => {};
+        }
+        firePaneAction(a: PaneAction): void {
+            this.paneAction?.(a);
+        }
+    }
+
+    /** Scripts whose first output lands when the test says so — a reload mounts panes in
+     *  whatever order the scripts answer. */
+    const waiting = new Map<string, () => void>();
+    const engine = (): ScriptingEngine => ({
+        language: 'pine',
+        capabilities: { streaming: true, visibleRange: true, inputs: true },
+        prepare: (source: string) =>
+            new Promise((resolve) => {
+                const prepared = { language: 'pine', inputs: [], meta: { title: source, overlay: false }, reactsToViewport: false, token: null };
+                waiting.set(source, () => resolve(prepared));
+            }),
+        execute: () => ({ stop: () => {}, update: () => {}, setVisibleRange: () => {}, notifyBars: () => {} }),
+    });
+    const answer = async (...scripts: string[]): Promise<void> => {
+        for (const s of scripts) {
+            await vi.waitFor(() => expect(waiting.has(s)).toBe(true)); // the chart yields a frame before preparing
+            waiting.get(s)!();
+            waiting.delete(s);
+            await settle();
+        }
+    };
+    const MANIFEST = ['A', 'B', 'C'].map((name) => ({ name, script: name, enabled: true }));
+
+    const paneCell = (seed: Partial<CellBoot> = {}, over: Partial<CellDeps> = {}): ChartCell =>
+        makeCell({ indicators: { natives: [], manifest: [] }, ...seed } as Partial<CellBoot>, {
+            chartDefaults: { renderer: PaneRenderer, drawings: false } as CellDeps['chartDefaults'],
+            engines: { pine: engine },
+            ...over,
+        });
+    /** What each study pane shows, top to bottom. */
+    const stack = (cell: ChartCell): string[] => {
+        const native = (id: string) => cell.chart.indicators().find((h) => h.id === id)?.nativeType;
+        const script = (id: string) => cell.instances.find((it) => it.handle?.id === id)?.entry.name;
+        const studies = cell.chart.panes.list().filter((p) => p.kind === 'study');
+        return studies.map((p) => p.indicators.map((i) => native(i.id) ?? script(i.id) ?? i.id).join('+'));
+    };
+    const paneOf = (cell: ChartCell, name: string): string => cell.chart.panes.list().filter((p) => p.kind === 'study')[stack(cell).indexOf(name)]!.id;
+    const saved = (cell: ChartCell): CellState => {
+        const { id: _id, ...state } = decodeState(encodeState({ version: 1, layout: '1', charts: [{ id: 'c1', ...cell.dehydrate() }] }))!.charts[0]!;
+        return state;
+    };
+    const NATIVES = { indicators: { natives: ['aroon', 'rsi', 'macd'], manifest: [] } } as Partial<CellBoot>;
+
+    it('a moved pane asks for a save, from code and from the pane buttons', async () => {
+        const onStateDirty = vi.fn();
+        const cell = paneCell(NATIVES, { onStateDirty });
+        await settle();
+        onStateDirty.mockClear();
+        cell.chart.panes.move(paneOf(cell, 'macd'), 'up');
+        expect(onStateDirty).toHaveBeenCalled();
+        onStateDirty.mockClear();
+        (lastRenderer as PaneRenderer).firePaneAction({ type: 'move', paneId: paneOf(cell, 'macd'), dir: 'up' });
+        expect(onStateDirty).toHaveBeenCalled();
+        expect(stack(cell)).toEqual(['macd', 'aroon', 'rsi']);
+        cell.destroy();
+    });
+
+    it('a reloaded chart stacks its panes as they were left, without asking for a save', async () => {
+        let cell = paneCell(NATIVES);
+        await settle();
+        cell.chart.panes.move(paneOf(cell, 'macd'), 'up').move(paneOf(cell, 'macd'), 'up');
+        expect(stack(cell)).toEqual(['macd', 'aroon', 'rsi']);
+        const state = saved(cell);
+        cell.destroy();
+
+        cell = paneCell(state as Partial<CellBoot>);
+        await settle();
+        expect(stack(cell)).toEqual(['macd', 'aroon', 'rsi']);
+        expect(saved(cell).paneOrder).toEqual(state.paneOrder);
+        expect(cell.history.canUndo).toBe(false);
+        cell.destroy();
+    });
+
+    it('script panes find their place whatever order the scripts answer in', async () => {
+        const doc = { indicators: { natives: ['aroon'], manifest: ['A', 'B', 'C'] }, paneOrder: ['manifest:2', 'native:0', 'manifest:0', 'manifest:1'] };
+        for (const order of [['A', 'B', 'C'], ['C', 'B', 'A'], ['B', 'A', 'C']]) {
+            const cell = paneCell(doc as Partial<CellBoot>);
+            cell.setManifest(MANIFEST, false);
+            await settle();
+            await answer(...order);
+            expect(stack(cell)).toEqual(['C', 'aroon', 'A', 'B']);
+            cell.destroy();
+        }
+    });
+
+    it('a save made while the scripts are still loading keeps their place', async () => {
+        const paneOrder = ['manifest:1', 'native:0', 'manifest:0'];
+        let settled = false;
+        const cell = paneCell({ indicators: { natives: ['aroon'], manifest: ['A', 'B'] }, paneOrder } as Partial<CellBoot>, { manifestSettled: () => settled });
+        await settle();
+        expect(saved(cell).paneOrder).toEqual(paneOrder); // the script list itself is not in yet
+        settled = true;
+        cell.setManifest(MANIFEST, false);
+        await settle();
+        expect(saved(cell).paneOrder).toEqual(paneOrder); // added, nothing computed
+        await answer('A');
+        expect(saved(cell).paneOrder).toEqual(paneOrder);
+        await answer('B');
+        expect(stack(cell)).toEqual(['B', 'aroon', 'A']);
+        cell.destroy();
+    });
+
+    it('a pane moved while others load stays where it was put', async () => {
+        const doc = { indicators: { natives: ['aroon', 'rsi'], manifest: ['A'] }, paneOrder: ['native:0', 'native:1', 'manifest:0'] };
+        const cell = paneCell(doc as Partial<CellBoot>);
+        cell.setManifest(MANIFEST, false);
+        await settle();
+        cell.chart.panes.move(paneOf(cell, 'rsi'), 'up');
+        await answer('A');
+        expect(stack(cell).filter((n) => n !== 'A')).toEqual(['rsi', 'aroon']);
+        cell.destroy();
+    });
+
+    it('a script the manifest no longer carries leaves the other panes in order', async () => {
+        const doc = { indicators: { natives: ['aroon', 'rsi'], manifest: ['Gone'] }, paneOrder: ['native:1', 'manifest:0', 'native:0'] };
+        const cell = paneCell(doc as Partial<CellBoot>);
+        cell.setManifest(MANIFEST, false);
+        await settle();
+        expect(stack(cell)).toEqual(['rsi', 'aroon']);
+        expect(saved(cell).paneOrder).toEqual(['native:1', 'native:0']);
+        cell.destroy();
+    });
+
+    it('applying a saved document to an open chart reorders its panes', async () => {
+        const cell = paneCell(NATIVES);
+        await settle();
+        cell.rehydrate({ ...SEED, ...NATIVES, paneOrder: ['native:2', 'native:0', 'native:1'] } as never);
+        await settle();
+        expect(stack(cell)).toEqual(['macd', 'aroon', 'rsi']);
+        cell.destroy();
+    });
+
+    it('a document without an order, or naming entries it does not hold, still loads', async () => {
+        for (const paneOrder of [undefined, ['native:9', 'manifest:4']]) {
+            const cell = paneCell({ ...NATIVES, paneOrder } as Partial<CellBoot>);
+            await settle();
+            expect(stack(cell)).toEqual(['aroon', 'rsi', 'macd']);
+            cell.destroy();
+        }
     });
 });

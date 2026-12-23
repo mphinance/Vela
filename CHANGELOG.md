@@ -2,6 +2,12 @@
 
 All notable changes to Vela, newest first.
 
+## [Unreleased]
+
+### Fixed
+
+- **Indicator panes stay in the order you left them.** Moving an indicator pane up or down is now saved with the chart, so a reload or a saved layout brings the panes back in the same order. Before, they returned in the order their indicators finished loading.
+
 ## [0.11.10]
 
 ### Added

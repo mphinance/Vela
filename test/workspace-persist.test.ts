@@ -34,6 +34,7 @@ const fullDoc: WorkspaceState = {
             rendererConfig: { theme: 'dark', nested: { any: ['shape'] } },
             drawings: { version: 1, items: [{ type: 'trendline' }] },
             indicators: { manifest: ['EMA 20'], natives: ['volume'] },
+            paneOrder: ['manifest:0', 'native:0'],
             ext: { 'velapro.indicators': [{ slug: 'smart-money', inputs: { len: 20 } }] },
         },
         { id: 'c2', symbol: 'ETHUSDT', timeframe: '15' },
@@ -298,6 +299,19 @@ describe('sanitizeState (the applyState gate)', () => {
         });
         expect(doc!.charts[0]).toEqual({ id: 'c1', scaleBeforeCompare: { mode: 'price', log: true } });
         expect(doc!.charts.slice(1)).toEqual([{ id: 'c2' }, { id: 'c3' }, { id: 'c4' }]);
+    });
+
+    it('keeps the pane order a chart was saved with, dropping repeats and anything but an indicator position', () => {
+        const doc = sanitizeState({
+            version: 1,
+            layout: '1',
+            charts: [
+                { id: 'c1', paneOrder: ['native:1', 'manifest:0', 'native:1', 'native:x', 'volume', 3] },
+                { id: 'c2', paneOrder: 'native:0' },
+                { id: 'c3', paneOrder: [null] },
+            ],
+        });
+        expect(doc!.charts).toEqual([{ id: 'c1', paneOrder: ['native:1', 'manifest:0'] }, { id: 'c2' }, { id: 'c3' }]);
     });
 
     it('filters shared favorites and per-chart display toggles by type', () => {

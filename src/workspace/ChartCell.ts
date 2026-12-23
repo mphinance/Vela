@@ -40,7 +40,8 @@ import {
     type ExternalIndicatorEntry,
     type WidgetContext,
 } from '../widget/contributions';
-import { prefixedSymbol, type CellState } from '../state/document';
+import { prefixedSymbol, type CellState, type PersistedPaneRef } from '../state/document';
+import { mergePaneOrder } from './pane-order';
 import { parseSymbol } from '../data/ProviderRegistry';
 import { isExchangeTimezone, normalizeTimezone, resolveTimezone, timezoneMenuRows } from '../core/timezones';
 import { applyPlotOverlayTokens } from '../ui';
@@ -370,6 +371,13 @@ export class ChartCell {
     /** A restored ledger's manifest entry NAMES, waiting for the manifest to resolve
      *  (a pool/persisted cell can be built before the shared manifest has loaded). */
     private pendingManifestNames: LedgerManifestEntry[] | null = null;
+    /** A restored pane order still being put back, top to bottom: a pane exists only once its
+     *  indicator mounts, and those mount in whatever order their data lands. `id` is the
+     *  indicator's id on THIS chart, once it is added. Null when every pane is in place — the
+     *  chart's own order is the truth from then on. */
+    private savedPanes: Array<{ ref: PersistedPaneRef; id?: string; placed?: boolean }> | null = null;
+    /** Restored panes are being moved into place — not an edit to save. */
+    private placingPanes = false;
     /** The volume auto-add rides the cell's first candles (`load:end`); until then the
      *  registry can't show it and the dehydrated ledger reports the INTENT instead. After
      *  them the chart itself reports an add still waiting for the symbol's facts. */
@@ -535,7 +543,14 @@ export class ChartCell {
             }
             this.stackNatives(restored);
             this.pendingManifestNames = [...seed.indicators.manifest] as LedgerManifestEntry[];
+            this.adoptPaneOrder(seed.paneOrder, seed.indicators.natives as LedgerNativeEntry[]);
         }
+        this.inner.on('pane:changed', () => this.placeSavedPanes());
+        this.inner.on('pane:moved', () => {
+            if (!this.placingPanes) this.deps.onStateDirty();
+        });
+        // Moving an indicator to a pane of its own, or out of one, changes the order too.
+        this.inner.on('indicator:moved', () => this.deps.onStateDirty());
         this.adoptScaleBeforeCompare(seed.scaleBeforeCompare);
         this.volumeIntent = seed.indicators ? seed.indicators.natives.some((e) => ledgerNativeType(e as LedgerNativeEntry) === 'volume') : deps.volume;
         // Third-party state rides in verbatim; the workspace triggers the handlers'
@@ -1476,16 +1491,97 @@ export class ChartCell {
         this.manifest = list;
         if (this.pendingManifestNames) {
             if (list.length === 0) return; // the manifest hasn't resolved yet — keep waiting
-            for (const led of this.pendingManifestNames) {
-                const entry = list.find((e) => e.name === ledgerEntryName(led));
-                if (entry) this.addManifestInstance(entry, { record: false, ...(typeof led === 'object' ? { inputs: led.inputs, props: led.props, hidden: led.hidden } : {}) });
-            }
-            this.pendingManifestNames = null;
+            this.restoreManifest(this.pendingManifestNames);
             return;
         }
         if (seedEnabled) {
             for (const entry of list) if (entry.enabled) this.addManifestInstance(entry, { record: false });
         }
+    }
+
+    /** Re-create a restored ledger's manifest instances by name; entries the manifest no
+     *  longer carries are dropped, with their place in the pane order. */
+    private restoreManifest(ledger: readonly LedgerManifestEntry[]): void {
+        ledger.forEach((led, i) => {
+            const entry = this.manifest.find((e) => e.name === ledgerEntryName(led));
+            const at = this.instances.length;
+            if (entry)
+                this.addManifestInstance(entry, {
+                    record: false,
+                    ...(typeof led === 'object' ? { inputs: led.inputs, props: led.props, hidden: led.hidden } : {}),
+                });
+            const id = this.instances[at]?.id;
+            const pane = this.savedPanes?.find((p) => p.ref === `manifest:${i}`);
+            if (pane && id !== undefined) pane.id = id;
+        });
+        this.pendingManifestNames = null;
+        if (this.savedPanes) this.savedPanes = this.savedPanes.filter((p) => p.id !== undefined);
+        this.placeSavedPanes();
+    }
+
+    /** Take a document's pane order, once its natives are on the chart (manifest entries
+     *  join as {@link restoreManifest} adds them). */
+    private adoptPaneOrder(order: CellState['paneOrder'], natives: readonly LedgerNativeEntry[]): void {
+        // Entries of one type were converged onto that type's instances in order.
+        const idsByType = new Map<string, string[]>();
+        for (const h of this.nativeHandles()) idsByType.set(h.nativeType!, [...(idsByType.get(h.nativeType!) ?? []), h.id]);
+        const ids = natives.map((e) => idsByType.get(ledgerNativeType(e))?.shift());
+        this.savedPanes = order?.map((ref) => ({ ref, id: ids[ref.startsWith('native:') ? Number(ref.slice(7)) : -1] })) ?? null;
+        this.placeSavedPanes();
+    }
+
+    /** The study panes on the chart, top to bottom, with the indicators each holds. */
+    private studyPanes(): Array<{ id: string; indicators: string[] }> {
+        const panes = this.inner?.panes.list() ?? [];
+        return panes.filter((p) => p.kind === 'study').map((p) => ({ id: p.id, indicators: p.indicators.map((i) => i.id) }));
+    }
+
+    /** Move the restored panes that just appeared to their saved place. Each is placed once,
+     *  relative to its saved neighbors: panes already there keep the order they have. */
+    private placeSavedPanes(): void {
+        const chart = this.inner;
+        const saved = this.savedPanes;
+        if (!chart || !saved || this.placingPanes || !chart.panes.supported) return;
+        const panes = this.studyPanes();
+        const paneOf = (id: string): string | undefined => panes.find((p) => p.indicators.includes(id))?.id;
+        const fresh = saved.filter((p) => !p.placed && p.id !== undefined && paneOf(p.id) !== undefined);
+        if (fresh.length === 0) return;
+        const mounted = panes.flatMap((p) => p.indicators);
+        const settled = mounted.filter((id) => !fresh.some((p) => p.id === id));
+        const order = mergePaneOrder(
+            settled,
+            saved.flatMap((p) => (p.id !== undefined && mounted.includes(p.id) ? [p.id] : [])),
+        );
+        const target = [...new Set(order.map((id) => paneOf(id)!))];
+        this.placingPanes = true;
+        try {
+            target.forEach((paneId, i) => {
+                while (this.studyPanes().findIndex((p) => p.id === paneId) > i) chart.panes.move(paneId, 'up');
+            });
+        } finally {
+            this.placingPanes = false;
+        }
+        for (const p of fresh) p.placed = true;
+        if (saved.every((p) => p.placed)) this.savedPanes = null;
+    }
+
+    /** The pane order a snapshot saves, as positions in the ledger it saves beside it. Panes
+     *  still to come keep the place they were restored with. */
+    private dehydratePaneOrder(): PersistedPaneRef[] | undefined {
+        const saved = this.savedPanes ?? [];
+        const refs = new Map<string, PersistedPaneRef>();
+        this.nativeHandles().forEach((h, i) => refs.set(h.id, `native:${i}`));
+        this.instances.filter((it) => !it.external).forEach((it, i) => it.handle && refs.set(it.handle.id, `manifest:${i}`));
+        // Until the manifest settles the ledger is saved as restored, so its positions still hold.
+        if (this.pendingManifestNames && !this.deps.manifestSettled()) {
+            for (const p of saved) if (p.id === undefined && p.ref.startsWith('manifest:')) refs.set(p.ref, p.ref);
+        }
+        const live = this.studyPanes().flatMap((p) => p.indicators);
+        const order = mergePaneOrder(
+            live,
+            saved.map((p) => p.id ?? p.ref),
+        ).flatMap((key) => refs.get(key) ?? []);
+        return order.length > 1 ? order : undefined;
     }
 
     /**
@@ -1495,7 +1591,7 @@ export class ChartCell {
      * resolves. Convergence is state application, not user edits — nothing enters the
      * undo timeline.
      */
-    private applyIndicatorLedger(led: { manifest: LedgerManifestEntry[]; natives: LedgerNativeEntry[] }): void {
+    private applyIndicatorLedger(led: { manifest: LedgerManifestEntry[]; natives: LedgerNativeEntry[] }, paneOrder: CellState['paneOrder']): void {
         const chart = this.inner;
         if (!chart) return;
         this.volumeIntent = led.natives.some((e) => ledgerNativeType(e) === 'volume');
@@ -1528,16 +1624,9 @@ export class ChartCell {
             }
             this.stackNatives(restored);
             for (const it of [...this.instances]) this.dropInstance(it);
+            this.adoptPaneOrder(paneOrder, led.natives);
             if (this.manifest.length > 0) {
-                for (const item of led.manifest) {
-                    const entry = this.manifest.find((e) => e.name === ledgerEntryName(item));
-                    if (entry)
-                        this.addManifestInstance(entry, {
-                            record: false,
-                            ...(typeof item === 'object' ? { inputs: item.inputs, props: item.props, hidden: item.hidden } : {}),
-                        });
-                }
-                this.pendingManifestNames = null;
+                this.restoreManifest(led.manifest);
             } else if (!this.deps.manifestSettled()) {
                 this.pendingManifestNames = [...led.manifest]; // consumed by setManifest on resolution
             } else {
@@ -1975,7 +2064,7 @@ export class ChartCell {
         // document's own bookmark is taken once its comparisons are on the chart.
         this.autoPercentPrev = null;
         if (cs.rendererConfig != null) this.inner.renderer.applyConfig(documentConfig(cs.rendererConfig));
-        if (cs.indicators) this.applyIndicatorLedger(cs.indicators as { manifest: LedgerManifestEntry[]; natives: LedgerNativeEntry[] });
+        if (cs.indicators) this.applyIndicatorLedger(cs.indicators as { manifest: LedgerManifestEntry[]; natives: LedgerNativeEntry[] }, cs.paneOrder);
         this.adoptScaleBeforeCompare(cs.scaleBeforeCompare);
         // Third-party state converges to the document too: the restored bag REPLACES
         // the baseline (absent in the document = the document carries none), then the
@@ -2025,6 +2114,7 @@ export class ChartCell {
         const statuslineParts = this.statusPrefs().parts;
         const rendererConfig = this.inner?.renderer.getConfig() ?? undefined;
         const places = stackingKeys(rendererConfig);
+        const paneOrder = this.dehydratePaneOrder();
         return {
             ...this.state,
             // The REQUESTED timeframe while a fallback shows another: a reload asks for it again.
@@ -2062,6 +2152,7 @@ export class ChartCell {
                 manifestSettled: this.deps.manifestSettled(),
                 volumePending: (this.volumeMayBePending && this.volumeIntent) || (this.inner?.pendingNativeIndicators().includes('volume') ?? false),
             }),
+            ...(paneOrder ? { paneOrder } : {}),
             ...(ext ? { ext } : {}),
         };
     }
